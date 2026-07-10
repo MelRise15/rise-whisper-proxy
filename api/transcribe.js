@@ -1,18 +1,48 @@
 // Vercel Serverless Function: proxies audio transcription requests to
-// OpenAI's Whisper API, so the RISE hiring evaluator artifact (which runs in
-// a sandbox that can neither call api.openai.com directly nor send
-// FormData/multipart bodies through fetch) can still reach Whisper.
+// OpenAI's Whisper API for the RISE hiring evaluator artifact.
 //
-// The client sends the raw audio file as the request body (not wrapped in
-// FormData) with its original filename in an X-Filename header. This
-// function reconstructs the multipart form data OpenAI expects and calls
-// Whisper server-side, where there's no sandbox restriction at all.
+// This version accepts a REAL multipart/form-data submission (from a native
+// HTML <form> + hidden <iframe>, not a JS fetch() call) because fetch() in
+// the artifact's sandboxed environment has proven unreliable for this kind
+// of upload. Form submissions are a completely different, much older
+// browser mechanism and aren't subject to whatever is breaking fetch here.
+//
+// Because the client can't read a cross-origin iframe's response body
+// directly, this function replies with a tiny HTML page that posts the
+// transcription result back to the parent window via postMessage — a
+// mechanism explicitly designed to work across origins.
+
+import busboy from 'busboy';
 
 export const config = {
   api: {
-    bodyParser: false, // we need the raw bytes, not JSON/urlencoded parsing
+    bodyParser: false,
   },
 };
+
+function parseMultipart(req) {
+  return new Promise((resolve, reject) => {
+    const bb = busboy({ headers: req.headers });
+    const chunks = [];
+    let filename = 'audio.mp3';
+    let mimeType = 'application/octet-stream';
+    let reqId = '';
+    let formApiKey = '';
+
+    bb.on('file', (_name, stream, info) => {
+      filename = info.filename || filename;
+      mimeType = info.mimeType || mimeType;
+      stream.on('data', (d) => chunks.push(d));
+    });
+    bb.on('field', (name, value) => {
+      if (name === 'reqId') reqId = value;
+      if (name === 'apiKey') formApiKey = value;
+    });
+    bb.on('close', () => resolve({ buffer: Buffer.concat(chunks), filename, mimeType, reqId, formApiKey }));
+    bb.on('error', reject);
+    req.pipe(bb);
+  });
+}
 
 function readRawBody(req) {
   return new Promise((resolve, reject) => {
@@ -23,8 +53,16 @@ function readRawBody(req) {
   });
 }
 
+function htmlResponse(res, payload) {
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.status(200).send(
+    '<!doctype html><html><body><script>' +
+      'window.parent.postMessage(' + JSON.stringify(payload) + ', "*");' +
+      '</script></body></html>'
+  );
+}
+
 export default async function handler(req, res) {
-  // Allow the browser-based artifact to call this from any origin.
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Filename');
@@ -38,51 +76,86 @@ export default async function handler(req, res) {
     return;
   }
 
+  const url = new URL(req.url, 'https://' + req.headers.host);
+  const useIframeMode = url.searchParams.get('mode') === 'iframe';
+
   try {
-    const bodyBuffer = await readRawBody(req);
-    if (!bodyBuffer.length) {
+    const contentType = req.headers['content-type'] || '';
+    let buffer, filename, mimeType, reqId = '', formApiKey = '';
+
+    if (contentType.startsWith('multipart/form-data')) {
+      const parsed = await parseMultipart(req);
+      buffer = parsed.buffer;
+      filename = parsed.filename;
+      mimeType = parsed.mimeType;
+      reqId = parsed.reqId;
+      formApiKey = parsed.formApiKey;
+    } else {
+      // Backward-compatible path: raw file body with X-Filename header,
+      // used by the original fetch()-based client.
+      buffer = await readRawBody(req);
+      mimeType = contentType || 'application/octet-stream';
+      const filenameHeader = req.headers['x-filename'];
+      filename = filenameHeader ? decodeURIComponent(filenameHeader) : 'audio.mp3';
+    }
+
+    if (!buffer || !buffer.length) {
+      const errPayload = { type: 'whisper-result', reqId, error: 'No audio data received.' };
+      if (useIframeMode) return htmlResponse(res, errPayload);
       res.status(400).json({ error: 'No audio data received in the request body.' });
       return;
     }
 
-    const mimeType = req.headers['content-type'] || 'application/octet-stream';
-    const filenameHeader = req.headers['x-filename'];
-    const filename = filenameHeader ? decodeURIComponent(filenameHeader) : 'audio.mp3';
-
-    // Prefer a key stored server-side in Vercel's env vars, so the real
-    // OpenAI key never has to leave your server. Falls back to whatever key
-    // the client sent, if you'd rather manage it from the app instead.
     const forwardedAuth = req.headers['authorization'] || '';
-    const clientKey = forwardedAuth.startsWith('Bearer ') ? forwardedAuth.slice(7) : '';
-    const apiKey = process.env.OPENAI_API_KEY || clientKey;
+    const headerKey = forwardedAuth.startsWith('Bearer ') ? forwardedAuth.slice(7) : '';
+    const apiKey = process.env.OPENAI_API_KEY || formApiKey || headerKey;
 
     if (!apiKey) {
-      res.status(400).json({
-        error: 'No OpenAI API key available. Set OPENAI_API_KEY in your Vercel project settings, or send one from the client.',
-      });
+      const errPayload = { type: 'whisper-result', reqId, error: 'No OpenAI API key available. Set OPENAI_API_KEY in Vercel, or send one from the client.' };
+      if (useIframeMode) return htmlResponse(res, errPayload);
+      res.status(400).json(errPayload);
       return;
     }
 
-    // Reconstruct the multipart upload here, server-side — no sandbox to
-    // fight with in this environment, so FormData works normally.
     const form = new FormData();
-    const blob = new Blob([bodyBuffer], { type: mimeType });
+    const blob = new Blob([buffer], { type: mimeType });
     form.append('file', blob, filename);
     form.append('model', 'whisper-1');
 
     const openaiRes = await fetch('https://api.openai.com/v1/audio/transcriptions', {
       method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-      },
+      headers: { Authorization: `Bearer ${apiKey}` },
       body: form,
     });
 
-    const data = await openaiRes.text();
-    res.status(openaiRes.status);
+    const rawText = await openaiRes.text();
+
+    if (!openaiRes.ok) {
+      const errPayload = { type: 'whisper-result', reqId, error: 'OpenAI error (' + openaiRes.status + '): ' + rawText.slice(0, 300) };
+      if (useIframeMode) return htmlResponse(res, errPayload);
+      res.status(openaiRes.status);
+      res.setHeader('Content-Type', 'application/json');
+      res.send(rawText);
+      return;
+    }
+
+    let text = '';
+    try {
+      const parsed = JSON.parse(rawText);
+      text = parsed.text || '';
+    } catch {
+      text = rawText;
+    }
+
+    if (useIframeMode) {
+      return htmlResponse(res, { type: 'whisper-result', reqId, text });
+    }
+    res.status(200);
     res.setHeader('Content-Type', 'application/json');
-    res.send(data);
+    res.send(rawText);
   } catch (err) {
+    const errPayload = { type: 'whisper-result', error: 'Proxy error: ' + err.message };
+    if (useIframeMode) return htmlResponse(res, errPayload);
     res.status(500).json({ error: 'Proxy error', message: err.message });
   }
 }
